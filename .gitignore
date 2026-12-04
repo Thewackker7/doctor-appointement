@@ -1,0 +1,15 @@
+.env
+**/.env
+**/.env.local
+**/.env.*.local
+**/.next/
+/frontend-vite-backup/
+**/.venv/
+**/node_modules/
+**/dist/
+**/__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+.DS_Store
