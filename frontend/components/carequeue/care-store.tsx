@@ -4,7 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { api, connectQueue } from '@/lib/api'
 import { today, type Appointment, type AppointmentStatus, type Doctor, type Role, type User } from '@/lib/care-data'
 
-type RawUser = { id: number; name: string; email: string; role: Role }
+type RawUser = { id: number; name: string; email: string; role: string }
 type RawDoctor = { id: number; name: string; specialization: string; room: string; slot_minutes: number; initials: string }
 type RawAppointment = { id: number; doctor_id: number; doctor_name: string; specialization: string; appointment_date: string; appointment_time: string; token_number: number; status: string; patient_name: string; source?: string }
 type RawQueue = { queue: { id: number; token_number: number; appointment_time: string; status: string; patient_name: string }[] }
@@ -31,6 +31,14 @@ type CareStore = {
 const CareContext = createContext<CareStore | null>(null)
 const SESSION_KEY = 'carequeue-session'
 
+function normalizeAccount(account: RawUser): RawUser & { role: Role } {
+  const role = account.role?.trim().toLowerCase()
+  if (!['patient', 'doctor', 'receptionist', 'admin'].includes(role)) {
+    throw new Error(`Your account has an unsupported role (${account.role || 'missing'}). Ask your clinic administrator to correct the account role.`)
+  }
+  return { ...account, role: role as Role }
+}
+
 const fromStatus = (status: string): AppointmentStatus => status === 'canceled' ? 'cancelled' : (status as AppointmentStatus)
 function mapDoctor(d: RawDoctor): Doctor {
   return { id: String(d.id), name: d.name, specialization: d.specialization, room: d.room, minutes: d.slot_minutes, available: true, initials: d.initials }
@@ -50,6 +58,7 @@ export function CareProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState('')
 
   const loadData = useCallback(async (accessToken: string, account: RawUser) => {
+    account = normalizeAccount(account)
     const [rawDoctors, rawAppointments, rawDepartments] = await Promise.all([
       api<RawDoctor[]>('/api/doctors', { token: accessToken }),
       api<RawAppointment[]>(`/api/appointments/mine${account.role === 'patient' ? '' : `?day=${today}`}`, { token: accessToken }),
@@ -121,9 +130,10 @@ export function CareProvider({ children }: { children: ReactNode }) {
   const signIn = useCallback(async (email: string, password: string) => {
     setError('')
     const result = await api<AuthResult>('/api/auth/login', { method: 'POST', body: { email, password } })
+    const account = normalizeAccount(result.user)
     localStorage.setItem(SESSION_KEY, JSON.stringify({ access_token: result.access_token }))
     setToken(result.access_token)
-    await loadData(result.access_token, result.user)
+    await loadData(result.access_token, account)
   }, [loadData])
 
   const register = useCallback(async (input: { name: string; email: string; password: string; phone: string }) => {

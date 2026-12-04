@@ -100,7 +100,7 @@ export function LoginScreen() {
             </h1>
             <p className="text-muted-foreground leading-relaxed">
               {mode === 'signin'
-                ? 'Sign in to see your appointments and live queue position.'
+                ? 'Patients, doctors, front desk staff, and administrators all sign in here. Your dashboard opens based on the role assigned to your account.'
                 : 'It only takes a minute. Staff accounts are created by your clinic admin.'}
             </p>
           </div>
