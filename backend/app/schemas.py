@@ -30,6 +30,12 @@ class LoginIn(BaseModel):
         return bcrypt_length(value)
 
 
+class FirebaseExchangeIn(BaseModel):
+    id_token: str = Field(min_length=20)
+    name: str = Field(default="", max_length=120)
+    phone: str = Field(default="", max_length=32)
+
+
 class AppointmentIn(BaseModel):
     doctor_id: int
     appointment_date: date

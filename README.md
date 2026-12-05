@@ -40,6 +40,22 @@ render.yaml            Render backend blueprint
 
 The frontend reads `NEXT_PUBLIC_API_URL` from `.env.local` (copy `.env.example` if needed). The API defaults to `http://127.0.0.1:8081` on this workstation; interactive API docs are at `http://127.0.0.1:8081/docs`.
 
+### Firebase Authentication
+
+The sign-in and registration screen supports Google and email/password through Firebase Authentication. Email/password registration sends a verification link; the sign-in screen also offers password reset. The FastAPI API verifies Firebase ID tokens with Firebase Admin, maps verified email addresses to existing CareQueue users while preserving their roles, and issues the CareQueue API token used by appointments and queues. A new Firebase user is created as a patient. Protected dashboards and API role checks remain in CareQueue.
+
+Enable **Email/Password** and **Google** providers in Firebase Authentication, and add the production frontend domain to Firebase's authorized domains. The frontend uses these build-time variables:
+
+- `NEXT_PUBLIC_API_URL`
+- `NEXT_PUBLIC_FIREBASE_API_KEY`
+- `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`
+- `NEXT_PUBLIC_FIREBASE_PROJECT_ID`
+- `NEXT_PUBLIC_FIREBASE_APP_ID`
+
+On Render, set `FIREBASE_PROJECT_ID` and `FIREBASE_SERVICE_ACCOUNT_JSON` (the complete private service-account JSON). Never put the service-account JSON in a frontend variable, `.env.example`, or source control. The backend adds a Firebase identity column at startup for existing SQLite/PostgreSQL databases; the Supabase production database also has the nullable `users.firebase_uid` column and unique index. When Firebase is configured, staff created in **Care team** are also created in Firebase. Existing users are linked by verified email without creating a duplicate user row.
+
+Set Vercel's `NEXT_PUBLIC_API_URL` to the Render API origin. Set Render's `FRONTEND_ORIGINS` to the exact Vercel site origin. Vercel embeds `NEXT_PUBLIC_*` values during build, so redeploy the frontend after changing them. If frontend Firebase settings are blank, local demo mode retains its existing email/password path; that fallback is not the production identity provider.
+
 ### Demo sign-ins
 
 The `.env.example` opts into `DEMO_MODE=true` for a local seed database. The API seeds these accounts on an empty local database only when demo mode is enabled. Demo mode is off by default and must stay off for a public deployment.
@@ -72,13 +88,13 @@ Create a Web Service from the repository root using `render.yaml`, or configure:
 - Root directory: `backend`
 - Build: `pip install -r requirements.txt`
 - Start: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-- Environment: `DATABASE_URL`, `JWT_SECRET`, `FRONTEND_ORIGINS`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` (and keep `DEMO_MODE` unset or `false`)
+- Environment: `DATABASE_URL`, `JWT_SECRET`, `FRONTEND_ORIGINS`, `FIREBASE_PROJECT_ID`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` (and keep `DEMO_MODE` unset or `false`)
 
 Use a long random `JWT_SECRET`, the Supabase URI for `DATABASE_URL`, and the deployed Vercel origin for `FRONTEND_ORIGINS`. Set `CLINIC_TIMEZONE` to the clinic's IANA time zone (the default is `Asia/Kolkata`). Set `ADMIN_EMAIL` and a unique `ADMIN_PASSWORD` once to provision the first administrator, then sign in and add doctors/receptionists from **Doctors**. The in-memory WebSocket broadcast is single-instance; enable Redis pub/sub if scaling the API horizontally.
 
 ### Vercel
 
-Import the repository, set the project root to `frontend`, and add `NEXT_PUBLIC_API_URL` as the Render API origin (without a trailing slash). Next.js is detected and configured automatically. Set `FRONTEND_ORIGINS` on Render to the Vercel origin so browser requests are allowed.
+Import the repository, set the project root to `frontend`, and add `NEXT_PUBLIC_API_URL` as the Render API origin (without a trailing slash), plus the four `NEXT_PUBLIC_FIREBASE_*` values for the Firebase web app. Next.js is detected and configured automatically. Set `FRONTEND_ORIGINS` on Render to the Vercel origin so browser requests are allowed.
 
 ## Security and operating notes
 

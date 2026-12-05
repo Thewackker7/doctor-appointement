@@ -1,14 +1,16 @@
 from contextlib import asynccontextmanager
 from datetime import date, datetime
+import secrets
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import text
 from .config import clinic_today, settings
 from .database import Base, SessionLocal, engine, get_db
 from .models import Appointment, Department, Doctor, Patient, User
-from .schemas import AppointmentIn, LoginIn, RegisterIn, RescheduleIn, StaffIn, WalkInIn
+from .schemas import AppointmentIn, FirebaseExchangeIn, LoginIn, RegisterIn, RescheduleIn, StaffIn, WalkInIn
 from .security import create_token, current_user, decode_token, hash_password, require_roles, verify_password
 from .services import appointment_payload, doctor_for_user, enqueue, queue_payload
 from .realtime import hub
@@ -70,6 +72,14 @@ def provision_initial_admin():
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
+    with engine.begin() as connection:
+        columns = {row["name"] for row in connection.execute(text("PRAGMA table_info(users)"))} if settings.database_url.startswith("sqlite") else set()
+        if settings.database_url.startswith("sqlite") and "firebase_uid" not in columns:
+            connection.execute(text("ALTER TABLE users ADD COLUMN firebase_uid VARCHAR(128)"))
+            connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_firebase_uid ON users (firebase_uid)"))
+        elif not settings.database_url.startswith("sqlite"):
+            connection.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS firebase_uid VARCHAR(128)"))
+            connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_firebase_uid ON users (firebase_uid)"))
     ensure_departments()
     if settings.demo_mode:
         seed_demo()
@@ -105,6 +115,8 @@ def health():
 
 @app.post("/api/auth/register")
 def register(data: RegisterIn, db: Session = Depends(get_db)):
+    if settings.firebase_project_id:
+        raise HTTPException(410, "Use Firebase Authentication to create an account")
     email = data.email.lower()
     if db.scalar(select(User.id).where(User.email == email)):
         raise HTTPException(409, "An account with this email already exists")
@@ -119,11 +131,43 @@ def register(data: RegisterIn, db: Session = Depends(get_db)):
 
 @app.post("/api/auth/login")
 def login(data: LoginIn, db: Session = Depends(get_db)):
+    if settings.firebase_project_id:
+        raise HTTPException(410, "Use Firebase Authentication to sign in")
     user = db.scalar(select(User).where(User.email == data.email.lower()))
     if not user or not verify_password(data.password, user.password_hash):
         raise HTTPException(401, "Email or password is incorrect")
     if not user.active:
         raise HTTPException(403, "This account is inactive")
+    return {"access_token": create_token(user), "token_type": "bearer", "user": {"id": user.id, "name": user.name, "email": user.email, "role": user.role}}
+
+
+@app.post("/api/auth/firebase")
+def firebase_login(data: FirebaseExchangeIn, db: Session = Depends(get_db)):
+    from .firebase_auth import verify_firebase_id_token
+    claims = verify_firebase_id_token(data.id_token)
+    email = str(claims.get("email", "")).strip().lower()
+    uid = str(claims.get("uid", ""))
+    if not email or not uid or claims.get("email_verified") is not True:
+        raise HTTPException(403, "Verify your email address before continuing")
+    user = db.scalar(select(User).where(User.firebase_uid == uid))
+    if not user:
+        user = db.scalar(select(User).where(User.email == email))
+        if user and user.role != "patient":
+            # Staff accounts may only be linked to an already verified Firebase identity.
+            user.firebase_uid = uid
+        elif not user:
+            user = User(name=data.name.strip() or email.split("@", 1)[0], email=email, role="patient", password_hash=hash_password(secrets.token_urlsafe(32)), firebase_uid=uid)
+            db.add(user)
+            db.flush()
+            db.add(Patient(user_id=user.id, phone=data.phone.strip()))
+        else:
+            user.firebase_uid = uid
+    elif user.email.lower() != email:
+        raise HTTPException(403, "This Firebase account does not match its CareQueue profile")
+    if not user.active:
+        raise HTTPException(403, "This account is inactive")
+    db.commit()
+    db.refresh(user)
     return {"access_token": create_token(user), "token_type": "bearer", "user": {"id": user.id, "name": user.name, "email": user.email, "role": user.role}}
 
 
@@ -155,12 +199,23 @@ def create_staff(data: StaffIn, user: User = Depends(require_roles("admin")), db
     department = db.get(Department, data.department_id) if data.department_id else None
     if role == "doctor" and not department:
         raise HTTPException(400, "Choose a valid department for this doctor")
-    member = User(name=data.name.strip(), email=email, role=role, password_hash=hash_password(data.password))
+    firebase_uid = None
+    if settings.firebase_project_id:
+        from .firebase_auth import create_firebase_user, delete_firebase_user
+        firebase_user = create_firebase_user(email, data.password, data.name.strip())
+        firebase_uid = firebase_user.uid
+    member = User(name=data.name.strip(), email=email, role=role, password_hash=hash_password(data.password), firebase_uid=firebase_uid)
     db.add(member)
     db.flush()
     if role == "doctor":
         db.add(Doctor(user_id=member.id, department_id=department.id, room=data.room, slot_minutes=data.slot_minutes))
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        if firebase_uid:
+            delete_firebase_user(firebase_uid)
+        raise
     return {"id": member.id, "name": member.name, "email": member.email, "role": member.role}
 
 

@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     admin_email: str = ""
     admin_password: str = ""
     clinic_timezone: str = "Asia/Kolkata"
+    firebase_project_id: str = ""
+    firebase_service_account_json: str = ""
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

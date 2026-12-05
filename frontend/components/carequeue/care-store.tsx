@@ -2,6 +2,8 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, connectQueue } from '@/lib/api'
+import { firebaseAuth, firebaseConfigured, waitForFirebaseUser } from '@/lib/firebase'
+import { createUserWithEmailAndPassword, GoogleAuthProvider, sendEmailVerification, signInWithEmailAndPassword, signInWithPopup, signOut as firebaseSignOut, updateProfile } from 'firebase/auth'
 import { today, type Appointment, type AppointmentStatus, type Doctor, type Role, type User } from '@/lib/care-data'
 
 type RawUser = { id: number; name: string; email: string; role: string }
@@ -18,6 +20,7 @@ type CareStore = {
   ready: boolean
   error: string
   signIn: (email: string, password: string) => Promise<void>
+  signInWithGoogle: () => Promise<void>
   register: (input: { name: string; email: string; password: string; phone: string }) => Promise<void>
   signOut: () => void
   book: (input: { patientId: string; patientName: string; doctorId: string; date: string; email?: string }) => Promise<Appointment>
@@ -30,6 +33,7 @@ type CareStore = {
 
 const CareContext = createContext<CareStore | null>(null)
 const SESSION_KEY = 'carequeue-session'
+const PENDING_PROFILE_KEY = 'carequeue-pending-profile'
 
 function normalizeAccount(account: RawUser): RawUser & { role: Role } {
   const role = account.role?.trim().toLowerCase()
@@ -57,8 +61,8 @@ export function CareProvider({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false)
   const [error, setError] = useState('')
 
-  const loadData = useCallback(async (accessToken: string, account: RawUser) => {
-    account = normalizeAccount(account)
+  const loadData = useCallback(async (accessToken: string, rawAccount: RawUser) => {
+    const account = normalizeAccount(rawAccount)
     const [rawDoctors, rawAppointments, rawDepartments] = await Promise.all([
       api<RawDoctor[]>('/api/doctors', { token: accessToken }),
       api<RawAppointment[]>(`/api/appointments/mine${account.role === 'patient' ? '' : `?day=${today}`}`, { token: accessToken }),
@@ -96,13 +100,25 @@ export function CareProvider({ children }: { children: ReactNode }) {
     let cancelled = false
     const restore = async () => {
       const stored = localStorage.getItem(SESSION_KEY)
-      if (!stored) { setReady(true); return }
       try {
-        const saved = JSON.parse(stored) as { access_token: string }
-        const account = await api<RawUser>('/api/auth/me', { token: saved.access_token })
+        const saved = stored ? JSON.parse(stored) as { access_token: string } : null
+        let accessToken = saved?.access_token || ''
+        let account: RawUser
+        try {
+          if (!accessToken) throw new Error('No CareQueue session')
+          account = await api<RawUser>('/api/auth/me', { token: accessToken })
+        } catch (sessionError) {
+          const firebaseUser = firebaseConfigured ? await waitForFirebaseUser() : null
+          if (!firebaseUser) throw sessionError
+          const idToken = await firebaseUser.getIdToken(true)
+          const result = await api<AuthResult>('/api/auth/firebase', { method: 'POST', body: { id_token: idToken, name: firebaseUser.displayName || '', phone: firebaseUser.phoneNumber || '' } })
+          accessToken = result.access_token
+          account = result.user
+          localStorage.setItem(SESSION_KEY, JSON.stringify({ access_token: accessToken }))
+        }
         if (cancelled) return
-        setToken(saved.access_token)
-        await loadData(saved.access_token, account)
+        setToken(accessToken)
+        await loadData(accessToken, account)
       } catch {
         localStorage.removeItem(SESSION_KEY)
         if (!cancelled) setError('Your session expired. Please sign in again.')
@@ -129,7 +145,40 @@ export function CareProvider({ children }: { children: ReactNode }) {
 
   const signIn = useCallback(async (email: string, password: string) => {
     setError('')
-    const result = await api<AuthResult>('/api/auth/login', { method: 'POST', body: { email, password } })
+    let result: AuthResult
+    if (firebaseConfigured && firebaseAuth) {
+      const credential = await signInWithEmailAndPassword(firebaseAuth, email, password)
+      if (!credential.user.emailVerified) {
+        await sendEmailVerification(credential.user)
+        await firebaseSignOut(firebaseAuth)
+        throw new Error('Please verify your email using the link we just sent, then sign in again.')
+      }
+      const idToken = await credential.user.getIdToken(true)
+      const pendingProfile = localStorage.getItem(PENDING_PROFILE_KEY)
+      const profile = pendingProfile ? JSON.parse(pendingProfile) as { name?: string; phone?: string } : {}
+      result = await api<AuthResult>('/api/auth/firebase', { method: 'POST', body: { id_token: idToken, name: profile.name || credential.user.displayName || '', phone: profile.phone || credential.user.phoneNumber || '' } })
+      localStorage.removeItem(PENDING_PROFILE_KEY)
+    } else {
+      result = await api<AuthResult>('/api/auth/login', { method: 'POST', body: { email, password } })
+    }
+    const account = normalizeAccount(result.user)
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ access_token: result.access_token }))
+    setToken(result.access_token)
+    await loadData(result.access_token, account)
+  }, [loadData])
+
+  const signInWithGoogle = useCallback(async () => {
+    setError('')
+    if (!firebaseConfigured || !firebaseAuth) throw new Error('Google sign-in is not configured. Please contact the clinic.')
+    const provider = new GoogleAuthProvider()
+    provider.setCustomParameters({ prompt: 'select_account' })
+    const credential = await signInWithPopup(firebaseAuth, provider)
+    const idToken = await credential.user.getIdToken(true)
+    const result = await api<AuthResult>('/api/auth/firebase', {
+      method: 'POST',
+      body: { id_token: idToken, name: credential.user.displayName || '', phone: credential.user.phoneNumber || '' },
+    })
+    localStorage.removeItem(PENDING_PROFILE_KEY)
     const account = normalizeAccount(result.user)
     localStorage.setItem(SESSION_KEY, JSON.stringify({ access_token: result.access_token }))
     setToken(result.access_token)
@@ -138,6 +187,14 @@ export function CareProvider({ children }: { children: ReactNode }) {
 
   const register = useCallback(async (input: { name: string; email: string; password: string; phone: string }) => {
     setError('')
+    if (firebaseConfigured && firebaseAuth) {
+      const credential = await createUserWithEmailAndPassword(firebaseAuth, input.email, input.password)
+      await updateProfile(credential.user, { displayName: input.name })
+      localStorage.setItem(PENDING_PROFILE_KEY, JSON.stringify({ name: input.name, phone: input.phone }))
+      await sendEmailVerification(credential.user)
+      await firebaseSignOut(firebaseAuth)
+      throw new Error('Account created. Check your email for a verification link, then sign in.')
+    }
     const result = await api<AuthResult>('/api/auth/register', { method: 'POST', body: input })
     localStorage.setItem(SESSION_KEY, JSON.stringify({ access_token: result.access_token }))
     setToken(result.access_token)
@@ -145,6 +202,7 @@ export function CareProvider({ children }: { children: ReactNode }) {
   }, [loadData])
 
   const signOut = useCallback(() => {
+    if (firebaseAuth) void firebaseSignOut(firebaseAuth)
     localStorage.removeItem(SESSION_KEY)
     setToken(null); setRawUser(null); setUser(null); setAppointments([]); setError('')
   }, [])
@@ -191,7 +249,7 @@ export function CareProvider({ children }: { children: ReactNode }) {
     })
   }, [token, departments, perform])
 
-  const value = useMemo(() => ({ user, doctors, departments, appointments, ready, error, signIn, register, signOut, book, setStatus, callNext, reschedule, addDoctor, clearError: () => setError('') }), [user, doctors, departments, appointments, ready, error, signIn, register, signOut, book, setStatus, callNext, reschedule, addDoctor])
+  const value = useMemo(() => ({ user, doctors, departments, appointments, ready, error, signIn, signInWithGoogle, register, signOut, book, setStatus, callNext, reschedule, addDoctor, clearError: () => setError('') }), [user, doctors, departments, appointments, ready, error, signIn, signInWithGoogle, register, signOut, book, setStatus, callNext, reschedule, addDoctor])
   return <CareContext.Provider value={value}>{children}</CareContext.Provider>
 }
 

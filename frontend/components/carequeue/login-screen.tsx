@@ -2,6 +2,8 @@
 
 import Image from 'next/image'
 import { useState, type FormEvent } from 'react'
+import { sendPasswordResetEmail } from 'firebase/auth'
+import { firebaseAuth, firebaseConfigured } from '@/lib/firebase'
 import { ArrowRight, Eye, EyeOff, HeartPulse, Loader2, ShieldCheck, Stethoscope, UserRound, Users, Wrench } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ThemeToggle } from '@/components/theme-toggle'
@@ -31,7 +33,7 @@ export function Logo({ className }: { className?: string }) {
 }
 
 export function LoginScreen() {
-  const { signIn, register, error: sessionError } = useCare()
+  const { signIn, signInWithGoogle, register, error: sessionError } = useCare()
   const [mode, setMode] = useState<Mode>('signin')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -40,6 +42,7 @@ export function LoginScreen() {
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [notice, setNotice] = useState('')
 
   function fillDemo(role: Role) {
     const account = demoAccounts.find((a) => a.role === role)
@@ -48,6 +51,7 @@ export function LoginScreen() {
     setEmail(account.email)
     setPassword(account.password)
     setError('')
+    setNotice('')
   }
 
   async function handleSubmit(e: FormEvent) {
@@ -64,6 +68,19 @@ export function LoginScreen() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Sign-in failed. Please try again.')
     } finally { setLoading(false) }
+  }
+
+  async function handleGoogleSignIn() {
+    setError('')
+    setNotice('')
+    setLoading(true)
+    try {
+      await signInWithGoogle()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Google sign-in failed. Please try again.')
+    } finally {
+      setLoading(false)
+    }
   }
 
   return (
@@ -126,6 +143,21 @@ export function LoginScreen() {
             ))}
           </div>
 
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void handleGoogleSignIn()}
+            className="flex h-11 items-center justify-center gap-3 rounded-xl border bg-card text-sm font-medium transition-colors hover:bg-muted disabled:opacity-60"
+          >
+            <span aria-hidden="true" className="grid size-5 place-items-center rounded-full bg-white font-bold text-[#4285F4]">G</span>
+            Continue with Google
+          </button>
+          <div className="flex items-center gap-3 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+            <span className="h-px flex-1 bg-border" />
+            Or use email
+            <span className="h-px flex-1 bg-border" />
+          </div>
+
           <form onSubmit={handleSubmit} className="flex flex-col gap-4" noValidate={false}>
             {mode === 'register' && (
               <Field label="Full name" htmlFor="name">
@@ -177,6 +209,7 @@ export function LoginScreen() {
                 {error || sessionError}
               </p>
             )}
+            {notice && <p role="status" className="text-sm text-success">{notice}</p>}
 
             <Button type="submit" disabled={loading} className="mt-2 h-11 rounded-xl text-sm">
               {loading ? <Loader2 className="animate-spin" /> : null}
@@ -185,9 +218,19 @@ export function LoginScreen() {
             </Button>
 
             {mode === 'signin' && (
-              <p className="text-center text-sm text-muted-foreground">
-                Forgot your password? Contact your clinic front desk to reset it.
-              </p>
+              <button type="button" className="text-center text-sm text-muted-foreground underline-offset-4 hover:underline" onClick={async () => {
+                setError(''); setNotice('')
+                if (!email.trim()) { setError('Enter your email address first.'); return }
+                if (!firebaseConfigured || !firebaseAuth) { setError('Contact your clinic front desk to reset your password.'); return }
+                try {
+                  await sendPasswordResetEmail(firebaseAuth, email.trim())
+                  setNotice('If an account exists for that email, a password reset link has been sent.')
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : 'Could not send the password reset email.')
+                }
+              }}>
+                Forgot your password?
+              </button>
             )}
           </form>
 
